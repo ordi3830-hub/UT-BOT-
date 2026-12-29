@@ -1,11 +1,14 @@
 """
-Scanner principal:
-  1. Descarga la lista de TODOS los pares swap USDT de BingX (ordenados por volumen).
-  2. Para cada par, baja las velas del timeframe configurado.
-  3. Calcula UT Bot sobre las velas CONFIRMADAS (descarta la ultima si esta en curso).
-  4. Si hay senal nueva (no reportada antes) -> mensaje a Telegram y, si
-     TRADE_ENABLED=true, orden a mercado en BingX.
-  5. Persiste el estado (posicion y ultima senal por simbolo) en JSON.
+Scanner principal (UT Bot + ranking de las mejores senales):
+  1. Descarga la lista de TODOS los pares swap USDT de BingX (o filtro/top-N).
+  2. Para cada par, baja las velas del timeframe configurado (velas confirmadas).
+  3. Calcula UT Bot y, si hay senal nueva, la puntua con signal_score() (0-100):
+     fuerza del breakout vs ATR, volumen, tendencia EMA50/200 y RSI.
+  4. Rankea TODAS las candidatas del ciclo y SOLO ENVIA las top TOP_SIGNALS
+     (default 3; 0 = enviar todas). Las que no entran al top NO se marcan como
+     procesadas: se re-evaluan en el siguiente ciclo.
+  5. Envia mensaje a Telegram y, si TRADE_ENABLED=true, orden a mercado en BingX.
+  6. Persiste el estado (posicion y ultima senal por simbolo) en JSON.
 """
 import asyncio
 import json
@@ -54,8 +57,9 @@ class Scanner:
     # ---------- ciclo ----------
     async def run_forever(self):
         log.info(
-            "Scanner iniciado | interval=%s | TRADE_ENABLED=%s | MAX_SYMBOLS=%s",
+            "Scanner iniciado | interval=%s | TRADE_ENABLED=%s | MAX_SYMBOLS=%s | TOP_SIGNALS=%s",
             cfg.INTERVAL, cfg.TRADE_ENABLED, cfg.MAX_SYMBOLS or "todos",
+            cfg.TOP_SIGNALS or "todas",
         )
         while True:
             try:
@@ -65,24 +69,50 @@ class Scanner:
             await asyncio.sleep(cfg.SCAN_INTERVAL_SEC)
 
     async def scan_cycle(self):
-        # MAX_SYMBOLS > 0 -> top N por volumen 24h; 0 -> todos los pares USDT
+        self._cycle_count += 1
+
+        # 1) Recolectar y rankear TODAS las senales candidatas del ciclo
+        candidates = await self.collect_candidates()
+        log.info("Ciclo #%d | %d senales candidatas", self._cycle_count, len(candidates))
+        if not candidates:
+            self._save_state()
+            return
+
+        # 2) Seleccionar solo las TOP_SIGNALS mejores (0 = todas)
+        top = candidates if cfg.TOP_SIGNALS <= 0 else candidates[: cfg.TOP_SIGNALS]
+        skipped = len(candidates) - len(top)
+        if skipped > 0:
+            log.info(
+                "Top %d seleccionadas; %d descartadas (peor score enviado: %.1f)",
+                len(top), skipped, top[-1]["score"],
+            )
+
+        # 3) Enviar solo las mejores
+        for rank, cand in enumerate(top, start=1):
+            await self._dispatch(cand, rank)
+
+        self._save_state()
+
+    async def collect_candidates(self) -> list:
+        """Evalua todos los simbolos y devuelve candidatas rankeadas por score."""
         symbols = await self.bingx.swap_usdt_symbols(top_n=cfg.MAX_SYMBOLS)
         if cfg.SYMBOL_FILTER:
             symbols = [s for s in symbols if s in cfg.SYMBOL_FILTER]
 
-        self._cycle_count += 1
-        log.info("Ciclo #%d | %d simbolos", self._cycle_count, len(symbols))
-
+        candidates = []
         for symbol in symbols:
             try:
-                await self.process_symbol(symbol)
+                cand = await self._evaluate_symbol(symbol)
+                if cand is not None:
+                    candidates.append(cand)
             except BingXError as e:
                 log.debug("%s: error API %s", symbol, e)
             except Exception as e:  # noqa: BLE001
                 log.warning("%s: error %s", symbol, e)
             await asyncio.sleep(0.12)  # no saturar el rate limit publico
 
-        self._save_state()
+        candidates.sort(key=lambda c: c["score"], reverse=True)
+        return candidates
 
     def _interval_ms(self) -> int:
         unit = cfg.INTERVAL[-1].lower()
@@ -93,28 +123,32 @@ class Scanner:
         mult = {"m": 60, "h": 3600, "d": 86400, "w": 604800}.get(unit, 60)
         return n * mult * 1000
 
-    async def process_symbol(self, symbol: str):
+    async def _evaluate_symbol(self, symbol: str):
+        """Devuelve una candidata {symbol, side, score, ...} o None.
+        NO modifica estado ni envia nada (solo lectura)."""
         raw = await self.bingx.klines(symbol, cfg.INTERVAL, cfg.KLINE_LIMIT)
         if len(raw) < 30:
-            return
+            return None
         # descartar la ultima vela si aun no cerro (BingX envia la vela en curso)
         now_ms = int(time.time() * 1000)
         confirmed = raw[:-1] if raw[-1]["time"] + self._interval_ms() > now_ms else raw
         if len(confirmed) < 30:
-            return
+            return None
 
         candles = [Candle(**k) for k in confirmed]
         last = candles[-1]
 
         buy, sell, trail = utbot.scan_signals(candles, cfg.UT_MULT_BUY, cfg.UT_ATR_BUY)
         # El trailing de venta usa los parametros de venta; se combina cualquier senal.
-        buy2, sell2, _ = utbot.scan_signals(candles, cfg.UT_MULT_SELL, cfg.UT_ATR_SELL)
+        buy2, sell2, trail2 = utbot.scan_signals(candles, cfg.UT_MULT_SELL, cfg.UT_ATR_SELL)
         buy = buy or buy2
         sell = sell or sell2
+        if sell and not buy and trail2 is not None:
+            trail = trail2
 
-        st = self.state.setdefault(symbol, {"pos": 0, "last_signal_bar": 0})
+        st = self.state.get(symbol) or {"pos": 0, "last_signal_bar": 0}
         if last.time <= st.get("last_signal_bar", 0):
-            return  # senal de esta vela ya procesada
+            return None  # senal de esta vela ya procesada/enviada
 
         side = None
         if buy and st["pos"] <= 0:
@@ -122,21 +156,42 @@ class Scanner:
         elif sell and st["pos"] >= 0:
             side = "SHORT"
         if side is None:
-            return
+            return None
 
+        score = utbot.signal_score(candles, side, trail, cfg.UT_ATR_BUY)
+        return {
+            "symbol": symbol,
+            "side": side,
+            "score": score,
+            "price": last.close,
+            "trail": trail,
+            "bar_time": last.time,
+        }
+
+    async def _dispatch(self, cand: dict, rank: int):
+        """Marca la senal como procesada, envia Telegram y ejecuta orden si aplica."""
+        symbol = cand["symbol"]
+        side = cand["side"]
+
+        st = self.state.setdefault(symbol, {"pos": 0, "last_signal_bar": 0})
+        if cand["bar_time"] <= st.get("last_signal_bar", 0):
+            return  # ya procesada (doble dispatch improbable, pero seguro)
         st["pos"] = 1 if side == "LONG" else -1
-        st["last_signal_bar"] = last.time
+        st["last_signal_bar"] = cand["bar_time"]
 
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, "🏅")
         msg = (
-            f"{'🟢' if side == 'LONG' else '🔴'} <b>UT Bot {side}</b> — {symbol}\n"
-            f"Timeframe: {cfg.INTERVAL} | Precio: {last.close}\n"
-            f"Trailing: {trail:.6f}\n"
-            f"Hora vela: {time.strftime('%Y-%m-%d %H:%M', time.gmtime(last.time / 1000))} UTC"
+            f"{medal} <b>TOP {rank} — UT Bot {side}</b> — {symbol}\n"
+            f"Score: <b>{cand['score']:.1f}</b>/100\n"
+            f"Timeframe: {cfg.INTERVAL} | Precio: {cand['price']}\n"
+            f"Trailing: {cand['trail']:.6f}\n"
+            f"Hora vela: {time.strftime('%Y-%m-%d %H:%M', time.gmtime(cand['bar_time'] / 1000))} UTC"
         )
         await telegram.send_text(self.session, msg)
+        log.info("ENVIADA top %d | %s %s | score %.1f", rank, symbol, side, cand["score"])
 
         if cfg.TRADE_ENABLED and self.bingx.api_key:
-            await self._execute_trade(symbol, side, last.close)
+            await self._execute_trade(symbol, side, cand["price"])
 
     async def _execute_trade(self, symbol: str, side: str, price: float):
         """Cierra la posicion contraria (si existe) y abre la nueva a mercado."""

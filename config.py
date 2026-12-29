@@ -44,6 +44,8 @@ class Cfg:
     KLINE_LIMIT = _i("KLINE_LIMIT", 300)
     MAX_SYMBOLS = _i("MAX_SYMBOLS", 0)
     SYMBOL_FILTER = [x.strip().upper() for x in _s("SYMBOL_FILTER").split(",") if x.strip()]
+    # Cuantas senales (las mejores por score) enviar por ciclo. 0 = todas.
+    TOP_SIGNALS = _i("TOP_SIGNALS", 3)
 
     # UT Bot
     UT_MULT_BUY = _f("UT_MULT_BUY", 2.0)

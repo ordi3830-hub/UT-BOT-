@@ -119,6 +119,27 @@ de posiciones entre redepliegues, monta un **Volume** en `/data` y usa
 3. Señal = cruce del close sobre/bajo el trailing **en la última vela confirmada**,
    alternando lado (long ↔ short), igual que `posState` en tu Pine Script.
 4. Cada vela solo dispara **una** señal (estado persistido por símbolo).
+4. Cada vela solo dispara **una** señal (estado persistido por símbolo).
+
+## 🏆 Selección de las mejores señales (TOP_SIGNALS)
+
+En cada ciclo el bot **no envía todas las señales**: primero recolecta TODAS
+las candidatas del scan, las puntúa con un score 0–100 y **solo envía las N
+mejores** (default `TOP_SIGNALS=3`; pon `0` para enviar todas).
+
+El score pondera 4 cualidades (función `signal_score()` en `utbot.py`):
+
+| Componente | Puntos | Qué mide |
+|---|---|---|
+| Fuerza del breakout | 40 | Distancia close↔trailing en unidades de ATR (tope 3 ATR) |
+| Volumen | 25 | Volumen de la vela señal vs su media de 20 periodos (tope 2×) |
+| Tendencia | 20 | Acuerdo con EMA50/EMA200 (precio y cruce de EMAs a favor) |
+| Momentum RSI | 15 | RSI(14) a favor de la dirección, con castigo en extremos |
+
+- Las señales que **no** entraron al top NO se marcan como procesadas: se
+  re-evalúan en el siguiente ciclo por si mejoran su puntuación.
+- El mensaje de Telegram incluye medalla (🥇🥈🥉), posición TOP y el score.
+- Si `TRADE_ENABLED=true`, solo se ejecutan órdenes de las TOP N enviadas.
 
 ## Limitaciones conocidas
 
