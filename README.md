@@ -19,19 +19,22 @@ Bot en Python que replica la lógica **UT Bot** de tu Pine Script de TradingView
 ## Estructura
 
 ```
-bingx-utbot/
+(root del repositorio — subir TODO suelto a la raiz de GitHub)
 ├── Dockerfile          # imagen para Railway
 ├── requirements.txt    # aiohttp, python-dotenv
-├── .env.example        # plantilla de configuración (cópiala a .env)
+├── .env.example        # plantilla de configuracion (copiala a .env)
 ├── .gitignore
-└── src/
-    ├── main.py         # servidor HTTP (health) + arranca el scanner
-    ├── scanner.py      # escaneo de todos los símbolos, estado, órdenes
-    ├── utbot.py        # lógica UT Bot (ATR Wilder + trailing + cruce)
-    ├── bingx.py        # API pública y firmada (HMAC-SHA256) de BingX
-    ├── telegram.py     # envío de mensajes
-    └── config.py       # configuración por variables de entorno
+├── main.py             # servidor HTTP (health) + arranca el scanner
+├── scanner.py          # escaneo de todos los simbolos, estado, ordenes
+├── utbot.py            # logica UT Bot (ATR Wilder + trailing + cruce)
+├── bingx.py            # API publica y firmada (HMAC-SHA256) de BingX
+├── telegram.py         # envio de mensajes
+└── config.py           # configuracion por variables de entorno
 ```
+
+**Importante para Railway**: el `Dockerfile` y `requirements.txt` deben estar en
+la RAIZ del repositorio (no dentro de una subcarpeta). Al subir a GitHub, sube
+el CONTENIDO de esta carpeta, no la carpeta en si.
 
 ---
 
